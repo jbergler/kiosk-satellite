@@ -383,6 +383,9 @@ class _MwwWorker {
           // instant. Never replays the wake word: detection cannot precede it.
           // See WakeWordEngine.startAudioStream.
           'wakeEndSample': _absSamples,
+          // Where this detector had got to when it fired, which a backlog can
+          // put well behind the microphone.
+          'firedSample': _absSamples,
           // For the diagnostics log.
           'score': k.gate.windowMean,
           'threshold': k.gate.cutoff,

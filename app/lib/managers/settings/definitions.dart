@@ -7675,8 +7675,7 @@ const wakeWordDiagnostics = SettingDef<bool>(
   title: 'Enable wake word diagnostics',
   description:
       'Records the last 10 wake word activations and near misses with their '
-      'scores and a 3 second audio clip of each. Turning this off deletes '
-      'them.',
+      'scores and an audio clip of each. Turning this off deletes them.',
   category: 'Voice Satellite',
   subpage: 'Wake word diagnostics',
   dependsOn: 'wake_word.enabled',

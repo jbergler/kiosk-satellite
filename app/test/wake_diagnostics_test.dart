@@ -33,6 +33,21 @@ class _RecordingEngine extends WakeWordEngine {
   Uint8List clip = _pcm(List.filled(16000, 1000));
   Map<String, Object?>? detection = {'score': 0.91, 'threshold': 0.65};
 
+  /// The canned clip starts at sample 8000: the detection is 500 ms in, the
+  /// stream opened 12 ms later.
+  WakeTimeline? timeline =
+      WakeTimeline(
+          epoch: 0,
+          detected: 16000,
+          fired: 16000,
+          trim: 16000,
+          trimAligned: false)
+        ..streamOpened = 16192
+        ..sentFrom = 16192;
+
+  /// The clip is no longer in the recording (the engine restarted).
+  bool clipGone = false;
+
   @override
   Set<WakeWordEngineType> get supportedEngines => const {
     WakeWordEngineType.microWakeWord,
@@ -64,6 +79,16 @@ class _RecordingEngine extends WakeWordEngine {
 
   @override
   Map<String, Object?>? get lastDetection => detection;
+
+  @override
+  WakeTimeline? get lastTimeline => timeline;
+
+  @override
+  ({Uint8List pcm, int startSample})? clipAround(
+    WakeTimeline timeline, {
+    required Duration before,
+    required Duration after,
+  }) => recording && !clipGone ? (pcm: clip, startSample: 8000) : null;
 
   void Function(WakeWordModelRef, Map<String, Object?>)? nearMissSink;
 
@@ -172,6 +197,19 @@ void main() {
       expect(levels.peakDb, closeTo(0, 0.01));
     });
 
+    test(
+      'peaks are the loudest sample of each slice, as a share of full scale',
+      () {
+        final peaks = pcm16Peaks(_pcm([100, -16384, 0, 0, 32767, 5, 0, 0]), 4);
+        expect(peaks, hasLength(4));
+        expect(peaks[0], closeTo(0.5, 1e-9));
+        expect(peaks[1], 0);
+        expect(peaks[2], closeTo(32767 / 32768, 1e-9));
+        expect(peaks[3], 0);
+        expect(pcm16Peaks(_pcm([]), 3), [0, 0, 0]);
+      },
+    );
+
     test('half scale reads about -6 dBFS, silence minus infinity', () {
       final half = pcm16Levels(_pcm(List.filled(100, 16384)));
       expect(half.peakDb, closeTo(-6.02, 0.05));
@@ -236,6 +274,163 @@ void main() {
       expect(a.editDistance, 1);
       expect(a.durationMs, 3000);
       expect(a.clipped, 48000);
+    });
+
+    test('the marks survive a restart, and an older entry has none', () async {
+      await store().record(
+        wakeWord: 'Alexa',
+        engine: 'microWakeWord',
+        pcm: _pcm(List.filled(16000, 5)),
+        marks: const WakeClipMarks(
+          detectedMs: 3100,
+          trimMs: 3080,
+          trimAligned: false,
+          streamMs: 3112,
+        ),
+      );
+      final again = store();
+      await again.load();
+      final marks = again.activations.single.marks!;
+      expect(marks.detectedMs, 3100);
+      expect(marks.trimMs, 3080);
+      expect(marks.trimAligned, isFalse);
+      expect(marks.streamMs, 3112);
+      expect(marks.sentFromMs, isNull);
+
+      expect(
+        WakeActivation.fromJson({
+          'id': '1',
+          'at': '2026-09-25T12:00:00Z',
+        })!.marks,
+        isNull,
+      );
+    });
+
+    group('who got each stretch of a clip', () {
+      List<String> regions(WakeClipMarks m, [int duration = 6000]) => [
+        for (final r in m.regions(duration)) '$r',
+      ];
+
+      test('an engine that cuts at the detection: the model, then Home '
+          'Assistant', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 3000,
+              trimAligned: false,
+              streamMs: 3000,
+              sentFromMs: 3000,
+            ),
+          ),
+          ['model 0-3000', 'sent 3000-6000'],
+        );
+      });
+
+      test('the buffer lost audio between the detection and the first '
+          'sample sent', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 3000,
+              trimAligned: false,
+              streamMs: 3900,
+              sentFromMs: 3900,
+            ),
+          ),
+          ['model 0-3000', 'dropped 3000-3900', 'sent 3900-6000'],
+        );
+      });
+
+      test('a detector that fired long before the app caught up heard '
+          'nothing after it', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              firedMs: 770,
+              trimMs: 770,
+              trimAligned: false,
+              streamMs: 3000,
+              sentFromMs: 2368,
+            ),
+          ),
+          ['model 0-770', 'dropped 770-2368', 'sent 2368-6000'],
+        );
+      });
+
+      test('an engine that can tell where the word ended: both heard the '
+          'stretch up to the detection', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 2500,
+              trimAligned: true,
+              streamMs: 3000,
+              sentFromMs: 2500,
+            ),
+          ),
+          ['model 0-2500', 'both 2500-3000', 'sent 3000-6000'],
+        );
+      });
+
+      test('audio meant for Home Assistant and lost is dropped even where '
+          'the model heard it', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 2500,
+              trimAligned: true,
+              streamMs: 3200,
+              sentFromMs: 3200,
+            ),
+          ),
+          ['model 0-2500', 'dropped 2500-3200', 'sent 3200-6000'],
+        );
+      });
+
+      test('a turn that never opened its stream sent nothing', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 3000,
+              trimAligned: false,
+            ),
+          ),
+          ['model 0-3000'],
+        );
+      });
+
+      test('marks outside a short clip are left off it', () {
+        expect(
+          regions(
+            const WakeClipMarks(
+              detectedMs: 3000,
+              trimMs: 3000,
+              trimAligned: false,
+              streamMs: 3000,
+              sentFromMs: 3000,
+            ),
+            2000,
+          ),
+          ['model 0-2000'],
+        );
+      });
+    });
+
+    test('clipPcm is the samples without the WAV header', () async {
+      final d = store();
+      final a = await d.record(
+        wakeWord: 'Alexa',
+        engine: 'e',
+        pcm: _pcm([7, -8, 9]),
+      );
+      expect(_samples((await d.clipPcm(a.id))!), [7, -8, 9]);
+      expect(await d.clipPcm('nope'), isNull);
     });
 
     test('a silent clip survives the JSON round trip', () async {
@@ -360,6 +555,7 @@ void main() {
         engines: {WakeWordEngineType.microWakeWord: engine},
         diagnostics: WakeWordDiagnostics(
           directory: () async => Directory('${tmp.path}/diag'),
+          tail: Duration.zero,
         ),
       );
       await wakeWord.init();
@@ -437,11 +633,26 @@ void main() {
       expect(a.engine, 'microWakeWord');
       expect(a.score, 0.91);
       expect(a.durationMs, 1000);
+      // Where the detection and the turn's audio fall in the clip.
+      expect(a.marks!.detectedMs, 500);
+      expect(a.marks!.trimMs, 500);
+      expect(a.marks!.trimAligned, isFalse);
+      expect(a.marks!.streamMs, 512);
+      expect(a.marks!.sentFromMs, 512);
 
       final list = await commands.execute('getWakeWordActivations', const {});
       final data = list.data as Map;
       expect(data['enabled'], isTrue);
-      expect((data['activations'] as List).single['id'], a.id);
+      final saved = (data['activations'] as List).single as Map;
+      expect(saved['id'], a.id);
+      expect(saved['marks'], {
+        'detectedMs': 500,
+        'firedMs': 500,
+        'trimMs': 500,
+        'trimAligned': false,
+        'streamMs': 512,
+        'sentFromMs': 512,
+      });
 
       final audio = await commands.execute('getWakeWordActivationAudio', {
         'id': a.id,
@@ -450,6 +661,51 @@ void main() {
       expect(String.fromCharCodes(wav.sublist(0, 4)), 'RIFF');
       expect(wav.length, 44 + 32000);
     });
+
+    test(
+      'a wake word whose clip is gone from the recording saves nothing',
+      () async {
+        await settings.set(defs.wakeWordDiagnostics, true);
+        await settle();
+        engine.clipGone = true;
+        await engine.onDetection!(nabu);
+        await settle();
+        expect(wakeWord.diagnostics.activations, isEmpty);
+      },
+    );
+
+    test('a stream the turn never opened leaves those marks out', () async {
+      await settings.set(defs.wakeWordDiagnostics, true);
+      await settle();
+      engine.timeline = WakeTimeline(
+        epoch: 0,
+        detected: 16000,
+        fired: 14000,
+        trim: 15000,
+        trimAligned: true,
+      );
+      await engine.onDetection!(nabu);
+      await settle();
+      final marks = wakeWord.diagnostics.activations.single.marks!;
+      expect(marks.trimMs, 437);
+      expect(marks.firedMs, 375, reason: 'the detector, not the app, fired');
+      expect(marks.trimAligned, isTrue);
+      expect(marks.streamMs, isNull);
+      expect(marks.sentFromMs, isNull);
+    });
+
+    test(
+      'a simulated wake keeps a clip that ends now, with no marks',
+      () async {
+        await settings.set(defs.wakeWordDiagnostics, true);
+        await settle();
+        await commands.execute('simulateWakeWord', const {});
+        await settle();
+        final a = wakeWord.diagnostics.activations.single;
+        expect(a.marks, isNull);
+        expect(a.score, isNull);
+      },
+    );
 
     test('turning it off deletes what it saved and stops recording', () async {
       await settings.set(defs.wakeWordDiagnostics, true);

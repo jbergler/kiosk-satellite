@@ -547,6 +547,9 @@ class _IsolateWorker {
           'id': k.id,
           'wakeWord': k.wakeWord,
           'wakeEndSample': wakeEnd,
+          // Where this detector had got to when it fired, which a backlog can
+          // put well behind the microphone.
+          'firedSample': _absSamples,
           // For the diagnostics log: what the match scored against what it
           // had to clear, and what the model actually heard.
           'score': conf.isFinite ? conf : 0.0,

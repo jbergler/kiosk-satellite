@@ -418,6 +418,164 @@ void main() {
           reason: 'replayed audio must be flagged so live meters skip it');
     });
 
+    test('the timeline places the detection and what the turn was handed',
+        () async {
+      await start();
+      await feed(1280, value: 3); // 0..1280: the wake word
+      await feed(1280, value: 5); // 1280..2560: the command
+      await engine.fireDetection(wakeEndSample: 1280);
+      final t = engine.lastTimeline!;
+      expect(t.detected, 2560);
+      expect(t.trim, 1280);
+      expect(t.trimAligned, isTrue);
+      expect(t.streamOpened, isNull, reason: 'no stream yet');
+
+      await feed(1280); // heard while the turn gets going
+      await engine.startAudioStream((_, _) {});
+      expect(t.streamOpened, 3840);
+      expect(t.sentFrom, 1280, reason: 'the pre-roll runs from the wake end');
+    });
+
+    test('a detection with no wake end is trimmed to the detection, unaligned',
+        () async {
+      await start();
+      await feed(1280);
+      await feed(1280);
+      await engine.fireDetection(wakeEndSample: null);
+      final t = engine.lastTimeline!;
+      expect(t.trim, t.detected);
+      expect(t.trimAligned, isFalse);
+
+      await engine.startAudioStream((_, _) {});
+      expect(t.streamOpened, t.detected);
+      expect(t.sentFrom, t.detected, reason: 'nothing is newer: no pre-roll');
+    });
+
+    test('the timeline shows the start the pre-roll ring had already dropped',
+        () async {
+      await start();
+      for (var i = 0; i < 10; i++) {
+        await feed(1280);
+      }
+      await engine.fireDetection(wakeEndSample: 0);
+      await engine.startAudioStream((_, _) {});
+      final t = engine.lastTimeline!;
+      expect(t.trim, 0);
+      expect(t.sentFrom, 2 * 1280,
+          reason: '8 chunks of 10 are left: the stream starts past the trim');
+    });
+
+    test('only the first stream after a detection is noted on its timeline',
+        () async {
+      await start();
+      await feed(1280);
+      await engine.fireDetection(wakeEndSample: 0);
+      await engine.startAudioStream((_, _) {});
+      final t = engine.lastTimeline!;
+      final opened = t.streamOpened;
+      await feed(1280);
+      await engine.startAudioStream((_, _) {}); // a restart of the stream
+      expect(t.streamOpened, opened);
+    });
+
+    test('clipAround cuts the window from before the detection to after it',
+        () async {
+      engine.recordAudio = true;
+      await start();
+      for (var i = 1; i <= 6; i++) {
+        await feed(1280, value: i); // chunk i holds the value i
+      }
+      await engine.fireDetection(wakeEndSample: 3840); // detected at 7680
+      await feed(1280, value: 7);
+      await feed(1280, value: 8);
+      final t = engine.lastTimeline!;
+
+      int at(Uint8List bytes, int sample) =>
+          ByteData.sublistView(bytes).getInt16(sample * 2, Endian.little);
+
+      final clip = engine.clipAround(t,
+          before: const Duration(milliseconds: 160),
+          after: const Duration(milliseconds: 80))!;
+      expect(clip.startSample, 5120);
+      expect(clip.pcm.length ~/ 2, 3840);
+      expect(at(clip.pcm, 0), 5);
+      expect(at(clip.pcm, 3839), 7, reason: 'ends 80 ms past the detection');
+
+      // Asked for more than has been heard: what there is, no more.
+      final long = engine.clipAround(t,
+          before: const Duration(milliseconds: 80),
+          after: const Duration(seconds: 10))!;
+      expect(long.startSample, 6400);
+      expect(at(long.pcm, long.pcm.length ~/ 2 - 1), 8);
+    });
+
+    test('clipAround is not available after a restart or without recording',
+        () async {
+      await start();
+      await feed(1280);
+      await engine.fireDetection(wakeEndSample: 0);
+      final t = engine.lastTimeline!;
+      const span = Duration(milliseconds: 80);
+      expect(engine.clipAround(t, before: span, after: span), isNull,
+          reason: 'recording is off');
+
+      engine.recordAudio = true;
+      await engine.stop();
+      await start();
+      await feed(1280);
+      expect(engine.clipAround(t, before: span, after: span), isNull,
+          reason: 'the clock restarted, the timeline points at nothing');
+      expect(engine.lastTimeline, isNull);
+    });
+
+    test('the timeline keeps where the detector fired, apart from the '
+        "app's own count", () async {
+      await start();
+      for (var i = 1; i <= 4; i++) {
+        await feed(1280, value: i);
+      }
+      await engine.fireDetection(wakeEndSample: 1280, firedSample: 1280);
+      final t = engine.lastTimeline!;
+      expect(t.detected, 5120, reason: 'the app had heard four chunks');
+      expect(t.fired, 1280, reason: 'the detector was three chunks behind');
+      expect(t.trim, 1280);
+    });
+
+    test('clipAround is centred on where the detector fired, not on the '
+        "app's own count", () async {
+      engine.recordAudio = true;
+      await start();
+      for (var i = 1; i <= 6; i++) {
+        await feed(1280, value: i); // chunk i holds the value i
+      }
+      // The app has heard six chunks; the detector fired after three.
+      await engine.fireDetection(wakeEndSample: 3840, firedSample: 3840);
+      await feed(1280, value: 7);
+      final t = engine.lastTimeline!;
+
+      int at(Uint8List bytes, int sample) =>
+          ByteData.sublistView(bytes).getInt16(sample * 2, Endian.little);
+
+      final clip = engine.clipAround(
+        t,
+        before: const Duration(milliseconds: 160),
+        after: const Duration(milliseconds: 80),
+      )!;
+      expect(clip.startSample, 1280, reason: '160 ms before sample 3840');
+      expect(clip.pcm.length ~/ 2, 3840);
+      expect(at(clip.pcm, 0), 2);
+      expect(at(clip.pcm, 3839), 4, reason: 'ends 80 ms past where it fired');
+    });
+
+    test("a detector that does not say where it fired stands in the app's "
+        'count', () async {
+      await start();
+      await feed(1280, value: 1);
+      await engine.fireDetection(wakeEndSample: 1280);
+      final t = engine.lastTimeline!;
+      expect(t.fired, t.detected);
+    });
+
     test('live audio after the stream opens is not flagged as pre-roll',
         () async {
       await start();
@@ -660,13 +818,15 @@ class _FakeIsolate {
   void crash() =>
       _toMain?.send(['Invalid argument(s): -1', '#0 somewhere (file.dart:1)']);
 
-  void detect({required int? wakeEndSample}) => _toMain?.send({
+  void detect({required int? wakeEndSample, int? firedSample}) =>
+      _toMain?.send({
         'type': WakeMsg.detection,
         'id': 'okay_nabu',
         'wakeWord': 'Okay Nabu',
         // Omitted entirely by an engine that cannot align its match, which is
         // not the same as sending null.
         'wakeEndSample': ?wakeEndSample,
+        'firedSample': ?firedSample,
       });
 }
 
@@ -725,8 +885,11 @@ class _FakeEngine extends IsolateWakeEngine {
   }
 
   /// Report a detection exactly as a compute isolate would.
-  Future<void> fireDetection({required int? wakeEndSample}) async {
-    isolate.detect(wakeEndSample: wakeEndSample);
+  Future<void> fireDetection({
+    required int? wakeEndSample,
+    int? firedSample,
+  }) async {
+    isolate.detect(wakeEndSample: wakeEndSample, firedSample: firedSample);
     await settle();
   }
 }

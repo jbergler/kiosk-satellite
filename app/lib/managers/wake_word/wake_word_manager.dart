@@ -1870,8 +1870,8 @@ class WakeWordManager extends Manager
     // audio source for the turn the page is about to run.
     _active = false;
     log.info(name, 'detected "${model.id}"');
-    // Before any await: the clip must end at the detection, not wherever
-    // the mic has got to once the screen is on.
+    // Before any await: the clip is placed on the detection's clock position
+    // and score as they are now, not as a later detection leaves them.
     _recordActivation(model, simulated: simulated);
     _lateClaim = null;
     // Another kiosk heard it louder: back to listening before anything
@@ -1905,17 +1905,79 @@ class WakeWordManager extends Manager
     _armResumeTimer();
   }
 
+  /// Clips waiting out their tail, so a disposal can cancel them.
+  final _pendingClips = <Timer>{};
+
+  /// Save the clip of a wake word detection: the audio before it and, once
+  /// [WakeWordDiagnostics.tail] has passed, what came after, with where the
+  /// detection and the turn's audio fall in it. The tail is what shows
+  /// whether the start of the command made it to the turn, so the clip is
+  /// cut when it is over, not at the detection.
+  ///
+  /// A wake the engine did not detect (simulated) has no clock position to
+  /// cut around: its clip ends now, with no marks.
   void _recordActivation(WakeWordModelRef model, {required bool simulated}) {
     if (!_diagnosticsOn) return;
-    final pcm = _engine.recentAudio(WakeWordDiagnostics.clipLength);
-    if (pcm == null || pcm.isEmpty) return;
+    final engine = _engine;
+    final timeline = simulated ? null : engine.lastTimeline;
+    final label = _config?.engine.label ?? '';
+    final at = DateTime.now();
+    // A simulated wake has no score; the engine's is an older one.
+    final detection = simulated ? null : engine.lastDetection;
+    if (timeline == null) {
+      final pcm = engine.recentAudio(WakeWordDiagnostics.clipLength);
+      if (pcm == null || pcm.isEmpty) return;
+      _saveActivation(model, label, pcm, detection, null, at);
+      return;
+    }
+    late final Timer timer;
+    timer = Timer(diagnostics.tail, () {
+      _pendingClips.remove(timer);
+      if (!_diagnosticsOn) return;
+      final clip = engine.clipAround(
+        timeline,
+        before: WakeWordDiagnostics.clipLength,
+        after: diagnostics.tail,
+      );
+      if (clip == null) return;
+      int ms(int sample) => (sample - clip.startSample) ~/ 16;
+      final streamed = timeline.streamOpened;
+      final sentFrom = timeline.sentFrom;
+      _saveActivation(
+        model,
+        label,
+        clip.pcm,
+        detection,
+        WakeClipMarks(
+          detectedMs: ms(timeline.detected),
+          firedMs: ms(timeline.fired),
+          trimMs: ms(timeline.trim),
+          trimAligned: timeline.trimAligned,
+          streamMs: streamed == null ? null : ms(streamed),
+          sentFromMs: sentFrom == null ? null : ms(sentFrom),
+        ),
+        at,
+      );
+    });
+    _pendingClips.add(timer);
+  }
+
+  void _saveActivation(
+    WakeWordModelRef model,
+    String engine,
+    Uint8List pcm,
+    Map<String, Object?>? detection,
+    WakeClipMarks? marks,
+    DateTime at,
+  ) {
     diagnostics
         .record(
           wakeWord: model.wakeWord,
-          engine: _config?.engine.label ?? '',
+          engine: engine,
           pcm: pcm,
-          // A simulated wake has no score; the engine's is an older one.
-          detection: simulated ? null : _engine.lastDetection,
+          detection: detection,
+          marks: marks,
+          at: at,
         )
         .then(
           (_) {},
@@ -2034,6 +2096,10 @@ class WakeWordManager extends Manager
     _cancelBackgroundReturn();
     await _remoteObservers?.cancel();
     _stopMicLevelWatch();
+    for (final timer in _pendingClips) {
+      timer.cancel();
+    }
+    _pendingClips.clear();
     _resumeTimer?.cancel();
     _micRetry?.cancel();
     await arbiter?.stop();

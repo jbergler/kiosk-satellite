@@ -302,6 +302,45 @@ class WakeWordConfig {
   }
 }
 
+/// Where one wake word detection, and the audio it led to, sit on the
+/// engine's sample clock: 16 samples to the millisecond, counted from the mic
+/// opening and shared with the detector. Diagnostics turns these into marks
+/// on the clip's waveform.
+class WakeTimeline {
+  WakeTimeline({
+    required this.epoch,
+    required this.detected,
+    required this.fired,
+    required this.trim,
+    required this.trimAligned,
+  });
+
+  /// Which run of the engine this is from. A restart zeroes the clock, so a
+  /// timeline of an earlier run no longer points at anything.
+  final int epoch;
+
+  /// Samples heard when the detection reached the app, the moment the engine
+  /// paused detection and called the turn.
+  final int detected;
+
+  /// Where the detector itself had got to when it fired. [detected] is the
+  /// app's own microphone count, which runs ahead of this by however far the
+  /// detector was behind, and the message took to arrive.
+  final int fired;
+
+  /// The sample the turn's audio is trimmed to start from: where the wake
+  /// word ended when the engine can tell ([trimAligned]), otherwise where
+  /// the detector fired, a little after the word did.
+  final int trim;
+  final bool trimAligned;
+
+  /// The clock when the turn opened the audio stream, and the first sample it
+  /// was handed: [trim] unless the ring had already dropped it. Null until
+  /// the stream opens (and for good when it never does).
+  int? streamOpened;
+  int? sentFrom;
+}
+
 abstract class WakeWordEngine {
   /// Engines this implementation can run natively. The manager reports
   /// `available: false` for configs outside this set so Voice Satellite
@@ -370,6 +409,24 @@ abstract class WakeWordEngine {
   /// Up to [length] of the newest audio the engine heard, as 16 kHz mono
   /// PCM16, or null when nothing is being recorded.
   Uint8List? recentAudio(Duration length) => null;
+
+  /// Where the latest wake word detection, and the audio handed to the turn
+  /// it started, fall on the engine's sample clock. Null before a detection,
+  /// and after the engine stops. The turn fills in the stream's part when it
+  /// opens the audio stream, so read it again later rather than keeping a
+  /// copy of what it holds now.
+  WakeTimeline? get lastTimeline => null;
+
+  /// [before] of audio up to where [timeline]'s detector fired and [after]
+  /// of it past that (as much of that as has been heard), as 16 kHz mono
+  /// PCM16, with the clock sample the audio starts at. Null when nothing is
+  /// being recorded, or the engine restarted since the detection and its
+  /// clock with it.
+  ({Uint8List pcm, int startSample})? clipAround(
+    WakeTimeline timeline, {
+    required Duration before,
+    required Duration after,
+  }) => null;
 
   /// The [length] of audio up to where the last wake word ended, and a
   /// little past it, as 16 kHz mono PCM16: the wake word itself, which tells

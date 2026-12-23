@@ -55,6 +55,27 @@ Uint8List pcm16Wav(Uint8List pcm, {int sampleRate = 16000}) {
   );
 }
 
+/// [buckets] equal slices of PCM16LE [pcm], each as the loudest sample in it
+/// (0 to 1 of full scale): the shape of a waveform at [buckets] pixels wide.
+/// Fewer than [buckets] samples leaves the tail buckets at 0.
+List<double> pcm16Peaks(Uint8List pcm, int buckets) {
+  final samples = pcm16Samples(pcm, 0, pcm.length & ~1);
+  final peaks = List<double>.filled(buckets, 0);
+  if (samples.isEmpty || buckets <= 0) return peaks;
+  for (var b = 0; b < buckets; b++) {
+    final from = samples.length * b ~/ buckets;
+    final to = math.max(from + 1, samples.length * (b + 1) ~/ buckets);
+    var peak = 0;
+    for (var i = from; i < to && i < samples.length; i++) {
+      final s = samples[i];
+      final a = s < 0 ? -s : s;
+      if (a > peak) peak = a;
+    }
+    peaks[b] = math.min(1.0, peak / 32768);
+  }
+  return peaks;
+}
+
 /// View PCM16LE without a copy when alignment and host byte order permit it.
 /// Platform messages and partial chunks can start at an odd buffer offset.
 Int16List pcm16Samples(Uint8List bytes, int start, int end) {

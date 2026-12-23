@@ -343,6 +343,9 @@ class _OwwWorker {
         // A window classifier: it knows the wake word happened recently, not
         // where it ended, so the stream starts at the detection instant.
         'wakeEndSample': _absSamples,
+        // Where this detector had got to when it fired, which a backlog can
+        // put well behind the microphone.
+        'firedSample': _absSamples,
         // For the diagnostics log.
         'score': probability,
         'threshold': k.gate.cutoff,

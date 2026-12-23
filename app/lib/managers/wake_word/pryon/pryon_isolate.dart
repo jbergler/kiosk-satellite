@@ -283,6 +283,9 @@ class _PryonWorker {
       // The service says where the word ended, so the stream starts right
       // after it.
       'wakeEndSample': end + _offset,
+      // Where this detector had got to when it fired, which a backlog can put
+      // well behind the microphone.
+      'firedSample': _absSamples,
       'score': score,
       'threshold': threshold,
     });

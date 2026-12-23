@@ -1,4 +1,8 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 import '../app_container.dart';
 import '../core/locale_dates.dart';
@@ -7,6 +11,7 @@ import '../managers/wake_word/wake_diagnostics.dart';
 import 'kit.dart';
 import 'toast.dart';
 import 'wake_audio_player.dart';
+import 'wake_waveform.dart';
 
 /// The activations and near misses wake word diagnostics saved, as two
 /// groups, newest first, the stop word's among them marked as such, each row
@@ -24,15 +29,44 @@ class WakeDiagnosticsLists extends StatefulWidget {
   State<WakeDiagnosticsLists> createState() => _WakeDiagnosticsListsState();
 }
 
-class _WakeDiagnosticsListsState extends State<WakeDiagnosticsLists> {
+class _WakeDiagnosticsListsState extends State<WakeDiagnosticsLists>
+    with SingleTickerProviderStateMixin {
   late final WakeAudioPlayer _player = WakeAudioPlayer(widget.container);
+
+  /// Activations whose waveform is open.
+  final _waveforms = <String>{};
+
+  /// Milliseconds into the clip that is playing, once a frame while one is.
+  /// The waveform of the playing clip draws it; the others are not given it.
+  final _playhead = ValueNotifier<int?>(null);
+  late final Ticker _ticker = createTicker(
+    (_) => _playhead.value = _player.elapsed?.inMilliseconds,
+  );
 
   WakeWordDiagnostics get _diagnostics => widget.container.wakeWord.diagnostics;
 
   @override
+  void initState() {
+    super.initState();
+    _player.addListener(_followPlayer);
+  }
+
+  @override
   void dispose() {
+    _player.removeListener(_followPlayer);
+    _ticker.dispose();
+    _playhead.dispose();
     _player.dispose();
     super.dispose();
+  }
+
+  void _followPlayer() {
+    if (_player.playing != null) {
+      if (!_ticker.isActive) _ticker.start();
+    } else {
+      if (_ticker.isActive) _ticker.stop();
+      _playhead.value = null;
+    }
   }
 
   Future<void> _toggle(WakeActivation a) async {
@@ -42,13 +76,35 @@ class _WakeDiagnosticsListsState extends State<WakeDiagnosticsLists> {
     }
     final file = await _diagnostics.clip(a.id);
     final ok = file != null && await _player.play(a.id, file: file);
-    if (!ok && mounted) {
-      showToast(
-        context,
-        title: voiceText(context, 'Could not play the sound.'),
-        kind: ToastKind.error,
-      );
-    }
+    if (!ok) _couldNotPlay();
+  }
+
+  /// Play [a] from [fromMs] into the clip to [toMs], or to the end: what a
+  /// click on a part of the waveform asks for.
+  Future<void> _playRange(WakeActivation a, int fromMs, int? toMs) async {
+    final pcm = await _diagnostics.clipPcm(a.id);
+    if (pcm == null) return _couldNotPlay();
+    // Whole samples: 16 of them to the millisecond, two bytes each.
+    int bytes(int ms) => math.min(ms * 32, pcm.length) & ~1;
+    final ok = await _player.play(
+      a.id,
+      pcm: Uint8List.sublistView(
+        pcm,
+        bytes(fromMs),
+        toMs == null ? pcm.length & ~1 : bytes(toMs),
+      ),
+      from: Duration(milliseconds: fromMs),
+    );
+    if (!ok) _couldNotPlay();
+  }
+
+  void _couldNotPlay() {
+    if (!mounted) return;
+    showToast(
+      context,
+      title: voiceText(context, 'Could not play the sound.'),
+      kind: ToastKind.error,
+    );
   }
 
   @override
@@ -83,7 +139,19 @@ class _WakeDiagnosticsListsState extends State<WakeDiagnosticsLists> {
     SettingsCard(
       children: entries.isEmpty
           ? [HintRow(voiceText(context, empty))]
-          : [for (final a in entries) _row(context, a)],
+          : [
+              for (final a in entries) ...[
+                _row(context, a),
+                if (_waveforms.contains(a.id))
+                  WakeWaveform(
+                    key: ValueKey(a.id),
+                    activation: a,
+                    diagnostics: _diagnostics,
+                    playhead: _player.playing == a.id ? _playhead : null,
+                    onPlay: (from, to) => _playRange(a, from, to),
+                  ),
+              ],
+            ],
     ),
   ];
 
@@ -91,11 +159,25 @@ class _WakeDiagnosticsListsState extends State<WakeDiagnosticsLists> {
     final theme = Theme.of(context);
     final playing = _player.playing == a.id;
     final muted = theme.colorScheme.onSurfaceVariant;
+    final shown = _waveforms.contains(a.id);
     return SettingsRow(
-      trailing: IconButton.filledTonal(
-        tooltip: voiceText(context, playing ? 'Stop' : 'Play'),
-        onPressed: () => _toggle(a),
-        icon: Icon(playing ? Icons.stop_rounded : Icons.play_arrow_rounded),
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(
+            tooltip: voiceText(context, shown ? 'Hide waveform' : 'Waveform'),
+            isSelected: shown,
+            onPressed: () => setState(
+              () => shown ? _waveforms.remove(a.id) : _waveforms.add(a.id),
+            ),
+            icon: const Icon(Icons.graphic_eq_rounded),
+          ),
+          IconButton.filledTonal(
+            tooltip: voiceText(context, playing ? 'Stop' : 'Play'),
+            onPressed: () => _toggle(a),
+            icon: Icon(playing ? Icons.stop_rounded : Icons.play_arrow_rounded),
+          ),
+        ],
       ),
       title: Text(a.wakeWord.isEmpty ? a.engine : a.wakeWord),
       subtitle: Text.rich(

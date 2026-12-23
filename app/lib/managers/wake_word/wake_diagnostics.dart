@@ -7,6 +7,142 @@ import 'package:path_provider/path_provider.dart';
 
 import 'pcm16.dart';
 
+/// Where, in milliseconds from the start of a saved clip, the detector fired
+/// and what became of the audio after it. A wake word's clip runs from before
+/// the word to a few seconds past the detection, and these are what its
+/// waveform marks.
+class WakeClipMarks {
+  const WakeClipMarks({
+    required this.detectedMs,
+    required this.trimMs,
+    required this.trimAligned,
+    this.firedMs,
+    this.streamMs,
+    this.sentFromMs,
+  });
+
+  /// The detection reached the app: detection paused, the turn called.
+  final int detectedMs;
+
+  /// Where the detector itself had got to when it fired, which is where the
+  /// wake word model stopped hearing the clip. Behind [detectedMs] by however
+  /// far the detector was behind the microphone. Null in entries saved before
+  /// it was kept, which stand in [detectedMs].
+  final int? firedMs;
+
+  /// The turn's audio was trimmed to start here: the wake word's end when
+  /// [trimAligned], otherwise the detector's firing, a little after the word.
+  final int trimMs;
+  final bool trimAligned;
+
+  /// The turn opened the audio stream here, and the first sample it was
+  /// handed. Null when it never did. [sentFromMs] past [trimMs] means the
+  /// pre-roll ring had already dropped the audio in between.
+  final int? streamMs;
+  final int? sentFromMs;
+
+  Map<String, Object?> toJson() => {
+    'detectedMs': detectedMs,
+    if (firedMs != null) 'firedMs': firedMs,
+    'trimMs': trimMs,
+    'trimAligned': trimAligned,
+    if (streamMs != null) 'streamMs': streamMs,
+    if (sentFromMs != null) 'sentFromMs': sentFromMs,
+  };
+
+  static WakeClipMarks? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final detected = (raw['detectedMs'] as num?)?.toInt();
+    final trim = (raw['trimMs'] as num?)?.toInt();
+    if (detected == null || trim == null) return null;
+    return WakeClipMarks(
+      detectedMs: detected,
+      firedMs: (raw['firedMs'] as num?)?.toInt(),
+      trimMs: trim,
+      trimAligned: raw['trimAligned'] == true,
+      streamMs: (raw['streamMs'] as num?)?.toInt(),
+      sentFromMs: (raw['sentFromMs'] as num?)?.toInt(),
+    );
+  }
+
+  /// Who got each stretch of a clip [durationMs] long, earliest first, with
+  /// no two neighbours of a kind and nothing for stretches nobody got.
+  ///
+  /// The wake word model heard everything up to where the detector fired.
+  /// Home Assistant was sent everything from [sentFromMs] on. A stretch both got
+  /// is where an engine that can tell where the wake word ended handed over
+  /// before detecting it. A stretch from the cut ([trimMs]) to where sending
+  /// began was meant for Home Assistant and never got there: the buffer had
+  /// already lost it, whoever else heard it.
+  List<WakeClipRegion> regions(int durationMs) {
+    final sent = sentFromMs;
+    final fired = firedMs ?? detectedMs;
+    final edges = <int>{0, durationMs, fired, trimMs, ?sent}
+      ..removeWhere((t) => t < 0 || t > durationMs);
+    final sorted = edges.toList()..sort();
+    final out = <WakeClipRegion>[];
+    for (var i = 0; i + 1 < sorted.length; i++) {
+      final from = sorted[i];
+      final to = sorted[i + 1];
+      final heard = from < fired;
+      final got = sent != null && from >= sent;
+      final lost = sent != null && from >= trimMs && from < sent;
+      final kind = lost
+          ? WakeClipRegionKind.dropped
+          : heard && got
+          ? WakeClipRegionKind.both
+          : heard
+          ? WakeClipRegionKind.model
+          : got
+          ? WakeClipRegionKind.sent
+          : null;
+      if (kind == null) continue;
+      if (out.isNotEmpty && out.last.kind == kind && out.last.toMs == from) {
+        out[out.length - 1] = WakeClipRegion(kind, out.last.fromMs, to);
+      } else {
+        out.add(WakeClipRegion(kind, from, to));
+      }
+    }
+    return out;
+  }
+}
+
+/// Who got a stretch of a wake word clip, see [WakeClipMarks.regions].
+enum WakeClipRegionKind {
+  /// Only the wake word model heard it: not sent to Home Assistant.
+  model,
+
+  /// The wake word model heard it and Home Assistant was sent it.
+  both,
+
+  /// Only sent to Home Assistant.
+  sent,
+
+  /// Meant for Home Assistant, lost on the way.
+  dropped,
+}
+
+class WakeClipRegion {
+  const WakeClipRegion(this.kind, this.fromMs, this.toMs);
+
+  final WakeClipRegionKind kind;
+  final int fromMs;
+  final int toMs;
+
+  @override
+  bool operator ==(Object other) =>
+      other is WakeClipRegion &&
+      other.kind == kind &&
+      other.fromMs == fromMs &&
+      other.toMs == toMs;
+
+  @override
+  int get hashCode => Object.hash(kind, fromMs, toMs);
+
+  @override
+  String toString() => '${kind.name} $fromMs-$toMs';
+}
+
 /// One wake word or stop word activation or near miss, as wake word
 /// diagnostics saved it.
 class WakeActivation {
@@ -26,6 +162,7 @@ class WakeActivation {
     this.trigger,
     this.decoded,
     this.editDistance,
+    this.marks,
   });
 
   /// Also the clip's file name, without the extension.
@@ -53,6 +190,10 @@ class WakeActivation {
   final String? decoded;
   final int? editDistance;
 
+  /// Where the detection and the turn's audio fall in the clip. Only a wake
+  /// word's clip has them: the others end at the detection.
+  final WakeClipMarks? marks;
+
   /// Clip length and levels, in dBFS.
   final int durationMs;
   final double peakDb;
@@ -78,6 +219,7 @@ class WakeActivation {
     if (trigger != null) 'trigger': trigger,
     if (decoded != null) 'decoded': decoded,
     if (editDistance != null) 'editDistance': editDistance,
+    if (marks != null) 'marks': marks!.toJson(),
     'durationMs': durationMs,
     // JSON has no -Infinity: a silent clip reads as null.
     'peakDb': _finite(peakDb),
@@ -102,6 +244,7 @@ class WakeActivation {
       trigger: raw['trigger'] as String?,
       decoded: raw['decoded'] as String?,
       editDistance: (raw['editDistance'] as num?)?.toInt(),
+      marks: WakeClipMarks.fromJson(raw['marks']),
       durationMs: (raw['durationMs'] as num?)?.toInt() ?? 0,
       peakDb: _finite(raw['peakDb']) ?? double.negativeInfinity,
       rmsDb: _finite(raw['rmsDb']) ?? double.negativeInfinity,
@@ -121,14 +264,20 @@ class WakeWordDiagnostics extends ChangeNotifier {
   WakeWordDiagnostics({
     @visibleForTesting Future<Directory> Function()? directory,
     this.capacity = 10,
+    this.tail = const Duration(seconds: 3),
   }) : _directory = directory ?? _defaultDirectory;
 
   static Future<Directory> _defaultDirectory() async => Directory(
     '${(await getApplicationSupportDirectory()).path}/wake_word_diagnostics',
   );
 
-  /// How much audio each activation keeps, ending at the detection.
+  /// How much audio each clip keeps, ending at the detection. A wake word's
+  /// keeps the same before it (the wake word starts well within it) and
+  /// [tail] after it.
   static const clipLength = Duration(seconds: 3);
+
+  /// How much of the turn a wake word's clip runs on for past the detection.
+  final Duration tail;
 
   final int capacity;
   final Future<Directory> Function() _directory;
@@ -187,6 +336,15 @@ class WakeWordDiagnostics extends ChangeNotifier {
     return await file.exists() ? file : null;
   }
 
+  /// The samples of the clip of [id] (16 kHz mono PCM16, without the WAV
+  /// header), or null when it is gone.
+  Future<Uint8List?> clipPcm(String id) async {
+    final file = await clip(id);
+    if (file == null) return null;
+    final wav = await file.readAsBytes();
+    return wav.length <= 44 ? null : Uint8List.sublistView(wav, 44);
+  }
+
   /// Save one activation, or a near miss when [nearMiss], of the stop word
   /// when [stop]: [pcm] is the audio leading up to it (16 kHz mono PCM16)
   /// and [detection] what the detector reported.
@@ -195,6 +353,7 @@ class WakeWordDiagnostics extends ChangeNotifier {
     required String engine,
     required Uint8List pcm,
     Map<String, Object?>? detection,
+    WakeClipMarks? marks,
     bool nearMiss = false,
     bool stop = false,
     DateTime? at,
@@ -224,6 +383,7 @@ class WakeWordDiagnostics extends ChangeNotifier {
         final num d when d >= 0 => d.toInt(),
         _ => null,
       },
+      marks: marks,
       durationMs: pcm.length ~/ 32,
       peakDb: levels.peakDb,
       rmsDb: levels.rmsDb,

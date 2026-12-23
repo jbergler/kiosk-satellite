@@ -29,6 +29,8 @@ class WakeAudioPlayer extends ChangeNotifier {
   String? _playing;
   String? _soundId;
   File? _temp;
+  Stopwatch? _clock;
+  Duration _from = Duration.zero;
   bool _holding = false;
   Timer? _release;
   StreamSubscription<SoundEnded>? _ended;
@@ -37,9 +39,24 @@ class WakeAudioPlayer extends ChangeNotifier {
   /// The key passed to [play] for what is playing now, or null.
   String? get playing => _playing;
 
+  /// How far into the clip playback is, or null when nothing is playing (or
+  /// the speaker has not been handed the file yet). Counted from when it was
+  /// handed, so it runs a little ahead of what is audible.
+  Duration? get elapsed {
+    final clock = _clock;
+    return clock == null ? null : _from + clock.elapsed;
+  }
+
   /// Play [file], or [pcm] (16 kHz mono PCM16) written to a temporary WAV.
-  /// [key] names it for [playing]. False when the player refused it.
-  Future<bool> play(String key, {File? file, Uint8List? pcm}) async {
+  /// [key] names it for [playing]. [from] is where in the clip [pcm] begins,
+  /// for [elapsed]: pass the tail of a clip and where it was cut from. False
+  /// when the player refused it.
+  Future<bool> play(
+    String key, {
+    File? file,
+    Uint8List? pcm,
+    Duration from = Duration.zero,
+  }) async {
     await stop();
     _hold();
     final id = 'wake-audio-${++_next}';
@@ -62,6 +79,10 @@ class WakeAudioPlayer extends ChangeNotifier {
     if (_soundId != id) return false;
     final ok = path != null && await container.sound.playFile(id, path);
     if (!ok && _soundId == id) _finish();
+    if (ok && _soundId == id) {
+      _from = from;
+      _clock = Stopwatch()..start();
+    }
     return ok;
   }
 
@@ -92,6 +113,7 @@ class WakeAudioPlayer extends ChangeNotifier {
     if (_soundId == null) return;
     _soundId = null;
     _playing = null;
+    _clock = null;
     final temp = _temp;
     _temp = null;
     if (temp != null) unawaited(temp.delete().then((_) {}, onError: (_) {}));

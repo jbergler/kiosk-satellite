@@ -293,6 +293,41 @@ abstract class IsolateWakeEngine extends WakeWordEngine {
     return Uint8List.sublistView(pcm, 0, pcm.length - (after - tail) * 2);
   }
 
+  /// Bumped when the engine stops, and with it the sample clock: a
+  /// [WakeTimeline] of an earlier run must not be read against the new one.
+  int _epoch = 0;
+  WakeTimeline? _timeline;
+
+  @override
+  WakeTimeline? get lastTimeline => _timeline;
+
+  @override
+  ({Uint8List pcm, int startSample})? clipAround(
+    WakeTimeline timeline, {
+    required Duration before,
+    required Duration after,
+  }) {
+    final ring = _recent;
+    if (ring == null || timeline.epoch != _epoch) return null;
+    final head = _preRoll.absSamples;
+    // Centred on where the detector fired, not on when the app got the
+    // detection: a detector that is behind the microphone would otherwise
+    // leave the wake word out of its own clip.
+    //
+    // The ring ends at the newest sample. Take it back to the start of the
+    // window, then cut off what lies past the window's end.
+    final end = math.min(timeline.fired + after.inMilliseconds * 16, head);
+    final unwanted = head - end;
+    final want = before.inMilliseconds * 16 + (end - timeline.fired);
+    final all = ring.last(math.min(ring.length, unwanted + want));
+    final length = all.length ~/ 2 - unwanted;
+    if (length <= 0) return null;
+    return (
+      pcm: Uint8List.sublistView(all, 0, length * 2),
+      startSample: end - length,
+    );
+  }
+
   Map<String, Object?>? _lastDetection;
 
   void Function(WakeWordModelRef, Map<String, Object?>)? _onNearMiss;
@@ -525,6 +560,17 @@ abstract class IsolateWakeEngine extends WakeWordEngine {
       samples += pcm.length ~/ 2;
       onChunk(pcm, true);
     }
+    // The first stream a detection leads to: note where it opened and what
+    // it was given, which is what the diagnostics clip marks.
+    final timeline = _timeline;
+    if (wakeEnd != null &&
+        timeline != null &&
+        timeline.epoch == _epoch &&
+        timeline.streamOpened == null) {
+      final head = _preRoll.absSamples;
+      timeline.streamOpened = head;
+      timeline.sentFrom = head - samples;
+    }
     log.info(
       tag,
       'audio stream started (${(samples / 16).round()}ms pre-roll'
@@ -644,7 +690,15 @@ abstract class IsolateWakeEngine extends WakeWordEngine {
     );
     // Fall back to "now": an engine that cannot align its match still must not
     // replay the wake word, and detection never precedes the wake word ending.
-    _wakeEndSample = msg['wakeEndSample'] as int? ?? _preRoll.absSamples;
+    final reportedEnd = msg['wakeEndSample'] as int?;
+    _wakeEndSample = reportedEnd ?? _preRoll.absSamples;
+    _timeline = WakeTimeline(
+      epoch: _epoch,
+      detected: _preRoll.absSamples,
+      fired: msg['firedSample'] as int? ?? _preRoll.absSamples,
+      trim: _wakeEndSample!,
+      trimAligned: wakeEndIsAligned && reportedEnd != null,
+    );
     // Keep the mic open — we are the audio source for the turn (the card
     // streams PCM from us instead of opening its own mic, which is what makes
     // wake -> STT instant and loses no speech). Just stop detecting.
@@ -699,6 +753,8 @@ abstract class IsolateWakeEngine extends WakeWordEngine {
     _detectionPaused = false;
     _wakeEndSample = null;
     _lastDetection = null;
+    _epoch++;
+    _timeline = null;
     _preRoll.reset();
     _wakeRing.clear();
     _recent?.clear();
